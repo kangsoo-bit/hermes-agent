@@ -68,6 +68,14 @@ _PLATFORM_CONNECT_TIMEOUT_SECS_DEFAULT = 30.0
 _ADAPTER_DISCONNECT_TIMEOUT_SECS_DEFAULT = 5.0
 _TELEGRAM_COMMAND_MENTION_RE = re.compile(r"(?<![\w:/])/([A-Za-z0-9][A-Za-z0-9_-]*)")
 
+# Telegram mobile clients can emit a no-space command+argument token when the
+# user picks a bot command from autocomplete and continues typing. Recover only
+# a tiny allowlist of session commands where the intended argument is common and
+# unambiguous enough for operator UX. Keep this narrow: a generic prefix match
+# would turn ordinary unknown commands into destructive session operations.
+_GLUED_ARG_SESSION_COMMANDS = ("new", "reset")
+
+
 _TELEGRAM_NOISY_STATUS_RE = re.compile(
     r"("  # transient/auxiliary status that should stay in logs, not Telegram chat
     r"auxiliary\s+.+\s+failed"
@@ -193,6 +201,32 @@ def _ensure_windows_gateway_venv_imports() -> None:
 def _gateway_platform_value(platform: Any) -> str:
     """Return a normalized gateway platform value for enums or raw strings."""
     return str(getattr(platform, "value", platform) or "").strip().lower()
+
+
+def _recover_glued_arg_session_command_text(text: str, command: str | None) -> str | None:
+    """Recover Telegram's no-space `/newTitle` form as `/new Title`.
+
+    The gateway normally parses slash commands by whitespace. Some Telegram
+    clients/autocomplete flows can hand us a single command token even when the
+    user intended a command plus a title/argument (observed as `/newss본부`).
+    Recover only the session split commands and require a suffix of at least two
+    characters so common unknown commands like `/news` still stay unknown.
+    """
+    if not text or not command or not text.startswith("/"):
+        return None
+    if " " in text or "\t" in text or "\n" in text:
+        return None
+    lowered = command.lower()
+    for prefix in _GLUED_ARG_SESSION_COMMANDS:
+        if not lowered.startswith(prefix) or lowered == prefix:
+            continue
+        suffix = command[len(prefix):].strip()
+        if len(suffix) < 2:
+            return None
+        # Preserve the original suffix casing/content, but normalize the command
+        # itself to the canonical prefix so aliases like `/resetFoo` dispatch.
+        return f"/{prefix} {suffix}"
+    return None
 
 
 def _is_transient_network_error(exc: BaseException) -> bool:
@@ -6859,6 +6893,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Otherwise control/session commands like /new or /help get silently
         # consumed as update answers instead of being dispatched normally.
         _quick_key = self._session_key_for_source(source)
+        _initial_command = event.get_command()
+        _recovered_text = _recover_glued_arg_session_command_text(event.text or "", _initial_command)
+        if _recovered_text is not None:
+            logger.info(
+                "Recovering no-space session command /%s as %s for %s",
+                _initial_command,
+                _recovered_text.split(None, 1)[0],
+                source.platform.value if source.platform else "?",
+            )
+            event.text = _recovered_text
         _update_prompts = getattr(self, "_update_prompt_pending", {})
         if _update_prompts.get(_quick_key):
             raw = (event.text or "").strip()
@@ -7419,6 +7463,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             is_gateway_known_command,
             resolve_command as _resolve_cmd,
         )
+
+        _recovered_text = _recover_glued_arg_session_command_text(event.text or "", command)
+        if _recovered_text is not None:
+            logger.info(
+                "Recovering no-space session command /%s as %s for %s",
+                command,
+                _recovered_text.split(None, 1)[0],
+                source.platform.value if source.platform else "?",
+            )
+            event.text = _recovered_text
+            command = event.get_command()
 
         # Resolve aliases to canonical name so dispatch and hook names
         # don't depend on the exact alias the user typed.

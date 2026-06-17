@@ -170,6 +170,60 @@ async def test_underscored_alias_for_hyphenated_builtin_not_flagged(monkeypatch)
         assert "Unknown command" not in result
 
 
+@pytest.mark.asyncio
+async def test_glued_new_command_recovers_title_args(monkeypatch):
+    """Telegram autocomplete may deliver `/newTitle` as one token.
+
+    Recover the narrow `/new <title>` intent instead of treating it as an
+    unknown command, while preserving the title as command args.
+    """
+    import gateway.run as gateway_run
+
+    runner = _make_runner()
+    runner._run_agent = AsyncMock(
+        side_effect=AssertionError("/new title should not reach the agent")
+    )
+    setattr(runner, "_is_telegram_topic_root_lobby", lambda source: False)
+
+    async def _fake_confirm(**kwargs):
+        event = kwargs["event"]
+        return f"confirm:{event.get_command()}:{event.get_command_args()}"
+
+    runner._maybe_confirm_destructive_slash = AsyncMock(side_effect=_fake_confirm)
+
+    monkeypatch.setattr(
+        gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"}
+    )
+
+    result = await runner._handle_message(_make_event("/newss본부"))
+
+    assert result == "confirm:new:ss본부"
+    runner._maybe_confirm_destructive_slash.assert_awaited_once()
+    runner._run_agent.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_glued_new_recovery_does_not_capture_news(monkeypatch):
+    """Keep the recovery narrow so common unknown `/news` stays unknown."""
+    import gateway.run as gateway_run
+
+    runner = _make_runner()
+    runner._run_agent = AsyncMock(
+        side_effect=AssertionError("unknown slash command leaked through")
+    )
+
+    monkeypatch.setattr(
+        gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"}
+    )
+
+    result = await runner._handle_message(_make_event("/news"))
+
+    assert result is not None
+    assert "Unknown command" in result
+    assert "/news" in result
+    runner._run_agent.assert_not_called()
+
+
 # ------------------------------------------------------------------
 # command:<name> decision hook — deny / handled / rewrite
 # ------------------------------------------------------------------
